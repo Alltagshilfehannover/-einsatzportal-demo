@@ -1575,6 +1575,54 @@ function sanitizeDeep(v){
   }
   return typeof v==='string' ? safeDbString(v) : v;
 }
+/* ============================================================
+   SICHERHEIT 11/2026 – Schutz gegen eingeschleusten Code (Stored XSS)
+   ------------------------------------------------------------
+   Alles, was aus der Datenbank kommt, wird an EINER Stelle entschärft,
+   bevor die App es weiterverarbeitet: Sobald ein Text wie HTML aussieht
+   ("<" gefolgt von Buchstabe, "/", "!" oder "?"), werden die spitzen
+   Klammern durch harmlose Anführungszeichen (‹ ›) ersetzt. Das gilt für
+   Werte UND für Schlüsselnamen in JSON-Feldern (dort saß der Angriff).
+   ============================================================ */
+function ddNeutralStr(s){
+  if(typeof s!=='string' || s.indexOf('<')<0) return s;
+  return /<\s*[a-zA-Z\/!?]/.test(s) ? s.replace(/</g,'\u2039').replace(/>/g,'\u203a') : s;
+}
+function ddNeutralKey(k){
+  k=String(k);
+  return /[<>`]/.test(k) ? k.replace(/[<>`"'\\]/g,'').slice(0,200) : k;
+}
+function ddNeutralDeep(v){
+  if(Array.isArray(v)) return v.map(ddNeutralDeep);
+  if(v && typeof v==='object'){
+    const out={};
+    Object.keys(v).forEach(function(k){ out[ddNeutralKey(k)]=ddNeutralDeep(v[k]); });
+    return out;
+  }
+  return typeof v==='string' ? ddNeutralStr(v) : v;
+}
+/* Wird dem Supabase-Client als fetch übergeben: jede Antwort der
+   Datenbank-Schnittstelle (/rest/v1/) läuft durch ddNeutralDeep. */
+function ddSafeFetch(input, init){
+  return fetch(input, init).then(function(res){
+    try{
+      const url=(typeof input==='string')?input:((input&&input.url)||'');
+      if(url.indexOf('/rest/v1/')<0) return res;
+      if(res.status===204||res.status===205||res.status===304) return res;
+      const ct=(res.headers.get('content-type')||'');
+      if(ct.indexOf('json')<0) return res;
+      return res.clone().text().then(function(t){
+        if(!t || t.indexOf('<')<0) return res;
+        let out;
+        try{ out=JSON.stringify(ddNeutralDeep(JSON.parse(t))); }
+        catch(e){ out=t.replace(/</g,'\u2039').replace(/>/g,'\u203a'); }
+        if(out===t) return res;
+        const h=new Headers(res.headers); h.delete('content-length'); h.delete('content-encoding');
+        return new Response(out,{status:res.status,statusText:res.statusText,headers:h});
+      }, function(){ return res; });
+    }catch(e){ return res; }
+  });
+}
 function sanitizeAllLocalData(){
   staff=sanitizeDeep(staff); customers=sanitizeDeep(customers); jobs=sanitizeDeep(jobs);
   applications=sanitizeDeep(applications); appointments=sanitizeDeep(appointments);
@@ -1697,7 +1745,8 @@ function initSupabase(){
           autoRefreshToken:true,      // Token automatisch erneuern
           detectSessionInUrl:true,    // Einladungs-/Reset-Token aus der URL erkennen
           storageKey:'dailydo-auth'
-        }
+        },
+        global:{ fetch: ddSafeFetch }   // SICHERHEIT 11/2026: DB-Antworten entschärfen
       });
       return true;
     }
@@ -1989,13 +2038,20 @@ function appClean(a){
   a.pets=(Array.isArray(a.pets)?a.pets:[]).map(s=>cleanInput(s,80));
   ['questionnaire','declaration'].forEach(f=>{
     const o=a[f]; if(!o||typeof o!=='object'){a[f]={};return;}
-    for(const k in o){ if(typeof o[k]==='string') o[k]=cleanInput(o[k],400); }
+    const n={};
+    for(const k in o){ const kk=/[<>"'`]/.test(k)?cleanInput(k,120):k; if(!kk) continue; n[kk]=(typeof o[k]==='string')?cleanInput(o[k],400):ddNeutralDeep(o[k]); }
+    a[f]=n;
   });
   ['signatures','docImages'].forEach(f=>{
     const o=a[f]; if(!o||typeof o!=='object'){a[f]={};return;}
-    for(const k in o){ if(typeof o[k]!=='string' || !/^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$/.test(o[k])) delete o[k]; }
+    for(const k in o){ if(/[<>"'`]/.test(k) || typeof o[k]!=='string' || !/^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$/.test(o[k])) delete o[k]; }
   });
-  if(a.docs&&typeof a.docs==='object'){ for(const k in a.docs){ a.docs[k]=!!a.docs[k]; } } else a.docs={};
+  if(a.docs&&typeof a.docs==='object'){
+    // SICHERHEIT 11/2026: Vertragsnamen (Schlüssel) sind Fremddaten -> entschärfen
+    const d={};
+    for(const k in a.docs){ const kk=/[<>"'`]/.test(k)?cleanInput(k,120):k; if(kk) d[kk]=!!a.docs[k]; }
+    a.docs=d;
+  } else a.docs={};
   return a;
 }
 
@@ -2974,7 +3030,7 @@ async function loadEmailTemplates(){
   try{
     const {data,error}=await sb.from('email_templates').select('*').eq('standort_id',currentStandortId).order('id');
     if(error) throw error;
-    if(data && data.length){ emailTemplates=data.map(rowToEmailTemplate); }
+    if(data && data.length){ emailTemplates=ddNeutralDeep(data.map(rowToEmailTemplate)).map(function(t){ t.name=cleanInput(t.name,200); t.key=cleanInput(t.key,80); return t; }); }
     else {
       emailTemplates=[];
       for(const t of DEFAULT_EMAIL_TEMPLATES){
@@ -2995,7 +3051,7 @@ async function loadStandorte(){
   try{
     const {data,error}=await sb.from('standorte').select('*').order('id');
     if(error) throw error;
-    standorte=(data||[]).map(rowToStandort);
+    standorte=sanitizeDeep((data||[]).map(rowToStandort));   // SICHERHEIT 11/2026
   }catch(e){ console.error('Laden standorte fehlgeschlagen:', e&&(e.message||e)); standorte=[]; }
   const saved=localStorage.getItem('dailydo-standort');
   if(saved && standorte.some(s=>String(s.id)===saved)){ currentStandortId=+saved; }
