@@ -1550,11 +1550,22 @@ const SECURITY_MAX_FILE = 6 * 1024 * 1024;
 const SECURITY_ALLOWED_FILE_TYPES = ['image/jpeg','image/png','image/webp','application/pdf'];
 const SECURITY_ALLOWED_IMAGE_TYPES = ['image/jpeg','image/png','image/webp'];
 
+/* SICHERHEIT 11/2026 (Paket 1): HTML-Entities, die der Browser in Klick-Befehlen
+   wieder in Anführungszeichen/Backslash/Klammern zurückverwandelt (&#39; &quot; …). */
+const DD_ENT=/&+(?=#|(?:quot|apos|bsol|grave|DiacriticalGrave|lt|gt|amp|lpar|rpar|Tab|NewLine)(?![a-zA-Z]))/gi;
+const DD_ENT_T=/&+(?=#|(?:quot|apos|bsol|grave|DiacriticalGrave|lt|gt|amp|lpar|rpar|Tab|NewLine)(?![a-zA-Z]))/i;
+function ddCleanKey(k){
+  k=String(k);
+  if(k==='__proto__'||k==='constructor'||k==='prototype') return '';
+  return (/[<>"'`\\]/.test(k)||DD_ENT_T.test(k)) ? cleanInput(k,200) : k;
+}
+function ddAttr(v){ return String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 function cleanInput(v, maxLen=SECURITY_MAX_TEXT){
   if(v===null || v===undefined) return '';
   return String(v)
     .replace(/[\u0000-\u001f\u007f]/g,' ')
-    .replace(/[<>"'`]/g,'')
+    .replace(/[<>"'`\\]/g,'')
+    .replace(DD_ENT,'')
     .replace(/\s+/g,' ')
     .trim()
     .slice(0,maxLen);
@@ -1570,7 +1581,7 @@ function sanitizeDeep(v){
   if(Array.isArray(v)) return v.map(sanitizeDeep);
   if(v && typeof v==='object'){
     const out={};
-    Object.keys(v).forEach(k=>{ out[k]=sanitizeDeep(v[k]); });
+    Object.keys(v).forEach(k=>{ const kk=ddCleanKey(k); if(kk) out[kk]=sanitizeDeep(v[k]); });
     return out;
   }
   return typeof v==='string' ? safeDbString(v) : v;
@@ -1585,18 +1596,19 @@ function sanitizeDeep(v){
    Werte UND für Schlüsselnamen in JSON-Feldern (dort saß der Angriff).
    ============================================================ */
 function ddNeutralStr(s){
-  if(typeof s!=='string' || s.indexOf('<')<0) return s;
+  if(typeof s!=='string') return s;
+  if(s.indexOf('&')>=0) s=s.replace(DD_ENT,'');
+  if(s.indexOf('<')<0) return s;
   return /<\s*[a-zA-Z\/!?]/.test(s) ? s.replace(/</g,'\u2039').replace(/>/g,'\u203a') : s;
 }
 function ddNeutralKey(k){
-  k=String(k);
-  return /[<>`]/.test(k) ? k.replace(/[<>`"'\\]/g,'').slice(0,200) : k;
+  return ddCleanKey(k);
 }
 function ddNeutralDeep(v){
   if(Array.isArray(v)) return v.map(ddNeutralDeep);
   if(v && typeof v==='object'){
     const out={};
-    Object.keys(v).forEach(function(k){ out[ddNeutralKey(k)]=ddNeutralDeep(v[k]); });
+    Object.keys(v).forEach(function(k){ const kk=ddNeutralKey(k); if(kk) out[kk]=ddNeutralDeep(v[k]); });
     return out;
   }
   return typeof v==='string' ? ddNeutralStr(v) : v;
@@ -1611,10 +1623,15 @@ function ddSafeFetch(input, init){
       if(res.status===204||res.status===205||res.status===304) return res;
       const ct=(res.headers.get('content-type')||'');
       if(ct.indexOf('json')<0) return res;
+      // Tabellen, in die Mitarbeiter-Konten oder das öffentliche Formular schreiben
+      // dürfen: sofort vollständig bereinigen (wie sanitizeAllLocalData), damit es
+      // kein Zeitfenster mit ungefilterten Daten mehr gibt.
+      const strict=/\/rest\/v1\/(mitarbeiter|kunden|termine|stundenzettel|auftraege|aufgaben|kommunikation|notizen|abtretungen|leistungsnachweise|beratungen|vertraege|aktivitaeten|bewerbungen|abwesenheiten)(\?|$)/.test(url);
       return res.clone().text().then(function(t){
-        if(!t || t.indexOf('<')<0) return res;
+        if(!t) return res;
+        if(!strict && !/[<&`]|\\u003c/i.test(t)) return res;
         let out;
-        try{ out=JSON.stringify(ddNeutralDeep(JSON.parse(t))); }
+        try{ const j=JSON.parse(t); out=JSON.stringify(strict?ddNeutralDeep(sanitizeDeep(j)):ddNeutralDeep(j)); }
         catch(e){ out=t.replace(/</g,'\u2039').replace(/>/g,'\u203a'); }
         if(out===t) return res;
         const h=new Headers(res.headers); h.delete('content-length'); h.delete('content-encoding');
@@ -1769,11 +1786,11 @@ function rowToStaff(r){return {
   id:r.id,first:r.first,last:r.last,role:r.role,status:r.status,skills:r.skills||[],area:r.area,phone:r.phone,email:r.email,gender:r.gender,
   maxHours:r.max_hours,days:r.days||[],window:r.time_window,wage:Number(r.wage),
   bonus:{earned:Number(r.bonus_earned),pending:Number(r.bonus_pending),reason:r.bonus_reason},
-  daysWorked:r.days_worked,color:r.color,hasLogin:r.has_login,login:r.login,
+  daysWorked:r.days_worked,color:(/^(#[0-9a-f]{3,8}|[a-z]{3,20}|(rgb|hsl)a?\([0-9.,%\s]+\))$/i.test(String(r.color||''))?r.color:null),hasLogin:r.has_login,login:r.login,
   standortId:r.standort_id,
   contracts:[], // werden separat geladen
   schulungen:r.schulungen||{}, // abgeschlossene Pflichtschulungen {id:{done,datum}}
-  avatar:r.avatar||'', // Profilbild (Daten-URL, klein) – Spalte via V4_MIGRATION.sql
+  avatar:(/^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+\/=]+$/.test(String(r.avatar||''))?r.avatar:''), // Profilbild (Daten-URL, klein) – Spalte via V4_MIGRATION.sql
   intern:{birth:r.birth,address:r.address,taxId:r.tax_id,taxClass:r.tax_class,kvNr:r.kv_nr,kasse:r.kasse,employment:r.employment,citizenship:r.citizenship,iban:r.iban}
 };}
 function custToRow(c){return {
@@ -2039,17 +2056,17 @@ function appClean(a){
   ['questionnaire','declaration'].forEach(f=>{
     const o=a[f]; if(!o||typeof o!=='object'){a[f]={};return;}
     const n={};
-    for(const k in o){ const kk=/[<>"'`]/.test(k)?cleanInput(k,120):k; if(!kk) continue; n[kk]=(typeof o[k]==='string')?cleanInput(o[k],400):ddNeutralDeep(o[k]); }
+    for(const k in o){ const kk=ddCleanKey(k); if(!kk) continue; n[kk]=(typeof o[k]==='string')?cleanInput(o[k],400):sanitizeDeep(o[k]); }
     a[f]=n;
   });
   ['signatures','docImages'].forEach(f=>{
     const o=a[f]; if(!o||typeof o!=='object'){a[f]={};return;}
-    for(const k in o){ if(/[<>"'`]/.test(k) || typeof o[k]!=='string' || !/^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$/.test(o[k])) delete o[k]; }
+    for(const k in o){ if(ddCleanKey(k)!==k || typeof o[k]!=='string' || !/^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$/.test(o[k])) delete o[k]; }
   });
   if(a.docs&&typeof a.docs==='object'){
     // SICHERHEIT 11/2026: Vertragsnamen (Schlüssel) sind Fremddaten -> entschärfen
     const d={};
-    for(const k in a.docs){ const kk=/[<>"'`]/.test(k)?cleanInput(k,120):k; if(kk) d[kk]=!!a.docs[k]; }
+    for(const k in a.docs){ const kk=ddCleanKey(k); if(kk) d[kk]=!!a.docs[k]; }
     a.docs=d;
   } else a.docs={};
   return a;
@@ -2079,6 +2096,7 @@ async function cloudDelete(table,id){ if(!CLOUD)return; try{const{error}=await s
 
 /* ---- Erstbefüllung: wenn DB leer, Demo-Daten hochladen ---- */
 async function seedIfEmpty(){
+  return false; // SICHERHEIT 11/2026: Beispieldaten werden nie mehr automatisch in die Datenbank geschrieben
   if(!currentStandortId) return false; // ohne Standort keine Demo-Daten anlegen
   try{
     // Prüfen, ob in mitarbeiter ODER kunden für DIESEN Standort schon Daten sind
@@ -3324,7 +3342,7 @@ async function loadUserList(){
     const resp=await callManageUsers('list',{});
     renderUserListTable(resp.users||[]);
   }catch(e){
-    body.innerHTML='<p style="color:var(--danger);padding:8px 0">Fehler beim Laden: '+(e.message||e)+'<br><span style="color:var(--muted);font-size:12.5px">Ist die Edge Function "manage-users" in Supabase deployt?</span></p>';
+    body.innerHTML='<p style="color:var(--danger);padding:8px 0">Fehler beim Laden: '+pvEsc(String(e.message||e))+'<br><span style="color:var(--muted);font-size:12.5px">Ist die Edge Function "manage-users" in Supabase deployt?</span></p>';
   }
 }
 function renderUserListTable(users){
@@ -3333,10 +3351,11 @@ function renderUserListTable(users){
   body.innerHTML='<table><thead><tr><th>E-Mail</th><th>Rolle</th><th>Status</th><th></th></tr></thead><tbody>'+
     users.map(u=>{
       const role=(u.role||'staff');
-      return '<tr><td>'+u.email+'</td>'+
-      '<td><select id="zg_role_'+u.id+'">'+Object.keys(ROLE_LABELS).map(r=>'<option value="'+r+'" '+(role===r?'selected':'')+'>'+ROLE_LABELS[r]+' ('+r+')</option>').join('')+'</select></td>'+
+      const uid=String(u.id||'').replace(/[^0-9a-fA-F-]/g,'');
+      return '<tr><td>'+ddAttr(u.email)+'</td>'+
+      '<td><select id="zg_role_'+uid+'">'+Object.keys(ROLE_LABELS).map(r=>'<option value="'+r+'" '+(role===r?'selected':'')+'>'+ROLE_LABELS[r]+' ('+r+')</option>').join('')+'</select></td>'+
       '<td>'+(u.confirmed?'<span class="tag green">bestätigt</span>':'<span class="tag amber">Einladung offen</span>')+'</td>'+
-      '<td style="text-align:right"><button class="btn-primary btn-sm" style="width:auto" onclick="setUserRole(\''+u.id+'\')">Rolle speichern</button></td></tr>';
+      '<td style="text-align:right"><button class="btn-primary btn-sm" style="width:auto" onclick="setUserRole(\''+uid+'\')">Rolle speichern</button></td></tr>';
     }).join('')+
     '</tbody></table>';
 }
@@ -3516,6 +3535,7 @@ async function logout(){
   // Bei echtem Modus die Supabase-Sitzung beenden
   if(USE_REAL_AUTH && sb){
     try{ await sb.auth.signOut(); }catch(e){}
+    try{ localStorage.removeItem('dailydo-geo-v1'); }catch(e){}
     // Seite neu laden: entfernt alle geladenen Kunden-/Mitarbeiterdaten
     // aus dem Browser-Speicher (z. B. an geteilten Rechnern wichtig).
     window.location.reload();
@@ -4147,7 +4167,8 @@ async function openMarketing(id){
 }
 async function downloadMarketing(id){
   const d=await marketingData(id); if(!d||!d.data) return;
-  const a=document.createElement('a'); a.href=d.data; a.download=d.name||'material';
+  const safe=safeDataUrl(d.data); if(!safe){ toast('Datei kann nicht geöffnet werden',true); return; }
+  const a=document.createElement('a'); a.href=safe; a.download=cleanInput(d.name||'material',120)||'material';
   document.body.appendChild(a); a.click(); a.remove();
 }
 function deleteMarketing(id){
@@ -4404,7 +4425,7 @@ function renderAdmin(view){
       '<div class="panel"><div class="panel-head"><h3>🛟 Backup jetzt herunterladen</h3></div><div class="panel-body" style="padding-top:14px">'+
         '<p style="font-size:14px;color:var(--muted);margin-bottom:14px">Erstellt sofort eine Sicherungsdatei (JSON) mit allen geladenen Daten dieses Standorts – Kunden, Mitarbeiter, Termine, Aufträge, Stundenzettel, Rechnungen, Aufgaben, Kommunikation. Die Datei kannst du selbst in Google Drive oder auf einen Stick legen.</p>'+
         '<button class="btn-primary" style="width:auto;padding:11px 20px" onclick="v4BackupDownload()">⬇ Backup-Datei herunterladen</button>'+
-        (last?'<p style="font-size:12.5px;color:var(--muted);margin-top:10px">Zuletzt heruntergeladen: '+last+'</p>':'')+
+        (last?'<p style="font-size:12.5px;color:var(--muted);margin-top:10px">Zuletzt heruntergeladen: '+cleanInput(last,60)+'</p>':'')+
       '</div></div>'+
       '<div class="panel"><div class="panel-head"><h3>☁️ Automatik: alle 12 h nach Google Drive</h3></div><div class="panel-body" style="padding-top:14px">'+
         '<p style="font-size:14px;color:var(--muted);margin-bottom:14px">Die Edge Function <b>backup</b> sichert alle Datenbank-Tabellen automatisch um 6 und 18 Uhr nach Google Drive. Einrichtung einmalig nötig – siehe <b>ANLEITUNG_BACKUP.md</b> (Google-Zugangsdaten als Secrets, Function deployen, BACKUP_CRON.sql ausführen).</p>'+
@@ -4443,11 +4464,10 @@ function renderAdmin(view){
   if(view==='mylogin'){
     c.innerHTML=head('Meine Zugangsdaten','Deine eigenen Anmeldedaten verwalten.')+
     '<div class="panel" style="max-width:520px"><div class="panel-body content-form" style="padding-top:18px">'+
-      '<label>Anzeigename</label><input id="ml_name" value="Daniel Dmytrov">'+
-      '<label>E-Mail / Benutzername</label><input id="ml_email" value="daniel@alltagshilfe.de">'+
-      '<label>Neues Passwort</label><input id="ml_pass" type="password" placeholder="Neues Passwort setzen">'+
-      '<label>Passwort wiederholen</label><input id="ml_pass2" type="password" placeholder="Wiederholen">'+
-      '<button class="btn-primary" style="width:auto;padding:11px 22px" onclick="toast(\'Zugangsdaten gespeichert\')">Speichern</button>'+
+      '<label>Angemeldet als</label><input id="ml_email" value="'+ddAttr(currentUserLabel)+'" readonly>'+
+      '<label>Neues Passwort</label><input id="ml_pass" type="password" autocomplete="new-password" placeholder="mindestens 12 Zeichen">'+
+      '<label>Passwort wiederholen</label><input id="ml_pass2" type="password" autocomplete="new-password" placeholder="Wiederholen">'+
+      '<button class="btn-primary" style="width:auto;padding:11px 22px" onclick="ddSaveMyPassword()">Passwort ändern</button>'+
     '</div></div>';
   }
 
@@ -5910,6 +5930,7 @@ function statusStepper(status){
     }).join('')+'</div>';
 }
 function approveApp(id){
+  if(!requireRoleAction('admin','buero')) return;
   const a=applications.find(x=>x.id===id);a.status='geprüft';
   if(CLOUD) cloudUpdate('bewerbungen',id,{status:'geprüft'});
   closeModal();document.getElementById('modalBox').classList.remove('wide');
@@ -5920,6 +5941,7 @@ function approveApp(id){
    vorausgefüllt; bei Tippfehlern o. Ä. kann das Büro hier eine andere
    Adresse eintragen – sie wird dann auch in der Bewerbung korrigiert. */
 function sendAppLogin(id){
+  if(!requireRoleAction('admin','buero')) return;
   const a=applications.find(x=>x.id===id); if(!a){toast('Bewerbung nicht gefunden',true);return;}
   document.getElementById('modalBox').classList.remove('wide');
   document.getElementById('modalTitle').textContent='Zugangsdaten senden – '+((a.first||'')+' '+(a.last||'')).trim();
@@ -5934,6 +5956,7 @@ function sendAppLogin(id){
   setTimeout(()=>{const e=document.getElementById('sal_email');if(e){e.focus();e.select();}},60);
 }
 function sendAppLoginJetzt(id){
+  if(!requireRoleAction('admin','buero')) return;
   const a=applications.find(x=>x.id===id); if(!a){toast('Bewerbung nicht gefunden',true);return;}
   const mail=(val('sal_email')||'').trim();
   if(!isValidEmail(mail)){ toastHint('Bitte eine gültige E-Mail-Adresse eingeben'); return; }
@@ -9019,7 +9042,22 @@ function deleteNote(id){
 }
 
 /* ============ DATUM-HELPERS ============ */
-function fmtDate(iso){if(!iso)return '';const p=String(iso).split('-');return p.length===3?p[2]+'.'+p[1]+'.'+p[0]:String(iso);}
+function fmtDate(iso){if(!iso)return '';const p=String(iso).split('-');return p.length===3?cleanInput(p[2]+'.'+p[1]+'.'+p[0],20):cleanInput(String(iso),40);}
+/* SICHERHEIT 11/2026 (Paket 1): „Meine Zugangsdaten" ändert das Passwort jetzt wirklich. */
+async function ddSaveMyPassword(){
+  const a=document.getElementById('ml_pass'), b=document.getElementById('ml_pass2');
+  const p1=a?a.value:'', p2=b?b.value:'';
+  if(!p1||p1.length<12){ toastHint('Bitte mindestens 12 Zeichen'); return; }
+  if(p1!==p2){ toast('Die Passwörter stimmen nicht überein',true); return; }
+  if(!sb){ toast('Keine Verbindung zur Datenbank',true); return; }
+  try{
+    const { data, error } = await sb.auth.updateUser({ password: p1 });
+    if(error){ toast('Passwort nicht geändert: '+error.message,true); return; }
+    if(!data||!data.user){ toast('Passwort nicht geändert – bitte neu anmelden und erneut versuchen.',true); return; }
+    if(a) a.value=''; if(b) b.value='';
+    toast('Passwort geändert');
+  }catch(e){ toast('Passwort nicht geändert: '+(e&&(e.message||e)),true); }
+}
 function fmtDateLong(iso){if(!iso)return '';const[y,m,d]=iso.split('-');const days=['So','Mo','Di','Mi','Do','Fr','Sa'];const months=['Jan','Feb','März','Apr','Mai','Juni','Juli','Aug','Sep','Okt','Nov','Dez'];const dt=new Date(+y,+m-1,+d);return days[dt.getDay()]+', '+(+d)+'. '+months[+m-1]+' '+y;}
 
 /* ============ MODAL / HELPERS ============ */
@@ -10014,6 +10052,8 @@ function deleteKt(id){
    ============================================================ */
 function csvEscape(v){
   v=(v===null||v===undefined)?'':String(v);
+  // SICHERHEIT 11/2026: Formeln in Excel verhindern (Zahlen/Telefonnummern bleiben unverändert)
+  if(/^[=+\-@\t\r]/.test(v) && !/^[+-]?[\d.,\s\/()-]+(\s?(€|%|Std\.?))?$/.test(v)) v="'"+v;
   if(/[",;\n]/.test(v)) return '"'+v.replace(/"/g,'""')+'"';
   return v;
 }
@@ -10419,7 +10459,7 @@ function openInvoiceModal(tsId){
     '</div>'+
     '<div style="display:flex;gap:9px;align-items:center;padding:7px 0;border-bottom:1px dashed var(--line)">'+
       '<input type="checkbox" id="inv_wege_chk" '+(wegeDefault>0?'checked':'')+' style="width:auto;margin:0" onchange="invoiceRecalcMulti()">'+
-      '<div style="flex:1;min-width:0"><div style="font-weight:600;font-size:13.5px">'+wegeText+'</div><div style="font-size:12px;color:var(--muted)">Pauschale je Rechnung</div></div>'+
+      '<div style="flex:1;min-width:0"><div style="font-weight:600;font-size:13.5px">'+ddAttr(wegeText)+'</div><div style="font-size:12px;color:var(--muted)">Pauschale je Rechnung</div></div>'+
       '<input type="number" id="inv_wege_betrag" min="0" step="0.01" value="'+wegeDefault.toFixed(2)+'" style="width:82px" oninput="invoiceRecalcMulti()" title="Betrag (€)">'+
     '</div>'+
     '<div class="reveal-row" style="margin-top:12px"><span class="k"><b>Gesamtbetrag</b></span><span class="v" id="inv_betrag"><b>0,00 €</b></span></div>'+
@@ -10622,7 +10662,7 @@ function openRwSettings(){
   document.getElementById('modalTitle').textContent='Rechnungs-Einstellungen';
   document.getElementById('modalBody').innerHTML=
     '<div class="section-label" style="margin-top:0">Nummernkreis</div>'+
-    '<div class="form-row"><div><label>Präfix</label><input id="rw_prefix" value="'+(p.nummerPrefix||'')+'" placeholder="z. B. REA-"></div>'+
+    '<div class="form-row"><div><label>Präfix</label><input id="rw_prefix" value="'+ddAttr(p.nummerPrefix)+'" placeholder="z. B. REA-"></div>'+
     '<div><label>Nächste Nummer</label><input id="rw_next" type="number" min="1" value="'+(p.naechsteNummer==null?'':p.naechsteNummer)+'" placeholder="leer = automatisch (RE-Jahr-0001)"></div></div>'+
     '<div class="section-label">Zahlung</div>'+
     '<div class="form-row"><div><label>Zahlungsziel (Tage)</label><input id="rw_ziel" type="number" min="1" value="'+(p.zahlungszielTage||14)+'"></div>'+
@@ -10640,16 +10680,16 @@ function openRwSettings(){
     '<label style="margin-top:12px;display:block">Standard-Rechnungsart (Titel)</label><input id="rw_reart" value="'+String(p.rechnungsartDefault||'').replace(/"/g,'&quot;')+'" placeholder="z. B. Entlastungsbetrag (§45b SGB XI) oder Verhinderungspflege (§39)">'+
     '<p style="color:var(--muted);font-size:12px;margin-top:2px">Kann bei jeder Rechnung im Erstellen-Dialog angepasst werden. Firma, Adresse, IK-, HR-, USt-Nr. kommen aus den Standort-Stammdaten (Menü „Standorte").</p>'+
     '<div class="section-label">Bankverbindung auf der Rechnung</div>'+
-    '<label>Bank</label><input id="rw_bank" value="'+(p.bankName||'')+'" placeholder="z. B. Volksbank in Schaumburg und Nienburg">'+
-    '<div class="form-row"><div><label>IBAN</label><input id="rw_iban" value="'+(p.iban||'')+'"></div>'+
-    '<div><label>BIC</label><input id="rw_bic" value="'+(p.bic||'')+'"></div></div>'+
+    '<label>Bank</label><input id="rw_bank" value="'+ddAttr(p.bankName)+'" placeholder="z. B. Volksbank in Schaumburg und Nienburg">'+
+    '<div class="form-row"><div><label>IBAN</label><input id="rw_iban" value="'+ddAttr(p.iban)+'"></div>'+
+    '<div><label>BIC</label><input id="rw_bic" value="'+ddAttr(p.bic)+'"></div></div>'+
     '<div class="section-label">Texte</div>'+
-    '<label>Abrechnungs-Hinweis</label><textarea id="rw_abr" rows="2">'+(p.abrHinweis||'')+'</textarea>'+
-    '<label>Umsatzsteuer-Hinweis</label><textarea id="rw_ust" rows="3">'+(p.ustHinweis||'')+'</textarea>'+
+    '<label>Abrechnungs-Hinweis</label><textarea id="rw_abr" rows="2">'+ddAttr(p.abrHinweis)+'</textarea>'+
+    '<label>Umsatzsteuer-Hinweis</label><textarea id="rw_ust" rows="3">'+ddAttr(p.ustHinweis)+'</textarea>'+
     '<label>Überweisungs-Hinweis</label><input id="rw_bitt" value="'+String(p.bittText||'').replace(/"/g,'&quot;')+'" placeholder="Wir bitten Sie, den Rechnungsbetrag …">'+
     '<label style="margin-top:12px;display:block">Datenschutz-Link (Fußzeile)</label><input id="rw_ds" value="'+String(p.datenschutzUrl||'').replace(/"/g,'&quot;')+'" placeholder="https://www.hannoverhilfe.de/datenschutz">'+
-    '<label style="margin-top:12px;display:block">Hinweis / Haftungsausschluss (Fußzeile)</label><textarea id="rw_haft" rows="3" placeholder="z. B. Haftungsausschluss bei Grundreinigung von Glas und Rahmen …">'+(p.haftungstext||'')+'</textarea>'+
-    '<label style="margin-top:12px;display:block">Zahlungs-Satz ({tage} wird ersetzt)</label><input id="rw_zahltext" value="'+(p.zahlungsText||'').replace(/"/g,'&quot;')+'">'+
+    '<label style="margin-top:12px;display:block">Hinweis / Haftungsausschluss (Fußzeile)</label><textarea id="rw_haft" rows="3" placeholder="z. B. Haftungsausschluss bei Grundreinigung von Glas und Rahmen …">'+ddAttr(p.haftungstext)+'</textarea>'+
+    '<label style="margin-top:12px;display:block">Zahlungs-Satz ({tage} wird ersetzt)</label><input id="rw_zahltext" value="'+ddAttr(p.zahlungsText)+'">'+
     '<p style="color:var(--muted);font-size:12.5px;margin-top:4px">Die Einstellungen gelten für den aktuellen Standort und fließen in alle neuen Rechnungs-PDFs ein. Steuerliche Texte bitte einmal vom Steuerberater prüfen lassen.</p>';
   document.getElementById('modalFoot').innerHTML=
     '<button class="btn-ghost" onclick="closeModal()">Abbrechen</button>'+
@@ -10657,6 +10697,7 @@ function openRwSettings(){
   openModal();
 }
 function saveRwSettings(){
+  if(!requireRoleAction('admin','buchhaltung')) return;
   const v=id=>document.getElementById(id)?document.getElementById(id).value.trim():'';
   const p=Object.assign({},rwParams(),{
     nummerPrefix:v('rw_prefix')||'RE-',
@@ -11764,14 +11805,14 @@ async function bankSearch(){
   if(!res.ok){ out.innerHTML='<p style="color:#b91c1c;font-size:13.5px">'+cleanInput(res.error||'Suche fehlgeschlagen',200)+'</p>'; return; }
   const banks=(res.data&&res.data.banks)||[];
   if(!banks.length){ out.innerHTML='<p style="color:var(--muted);font-size:13.5px">Keine Bank gefunden – anderen Suchbegriff versuchen (z. B. Ort dazu: „Volksbank Hannover").</p>'; return; }
-  out.innerHTML=banks.map(b=>'<div class="list-row" style="cursor:pointer" onclick="bankConnect(\''+String(b.name).replace(/'/g,"\\'").replace(/"/g,'&quot;')+'\')">'+
+  out.innerHTML=banks.map(b=>'<div class="list-row" style="cursor:pointer" onclick="bankConnect(\''+cleanInput(b.name,80)+'\')">'+
     '<div class="li-main"><b>'+cleanInput(b.name,80)+'</b><div class="li-sub">Kontozugriff gilt '+(b.validity?Math.round(b.validity/86400)+' Tage':'max. 90 Tage')+', dann neu bestätigen</div></div><span class="tag blue">verbinden →</span></div>').join('');
 }
 async function bankConnect(bankName){
   if(!requireRoleAction('admin','buchhaltung')) return;
   toast('Leite zur Bank weiter …');
   const res=await bankCall('startAuth',{bankName:bankName, redirectUrl:window.location.origin+window.location.pathname});
-  if(res.ok&&res.data&&res.data.url){ window.location.href=res.data.url; }
+  if(res.ok&&res.data&&res.data.url&&/^https:\/\//i.test(String(res.data.url))){ window.location.href=res.data.url; }
 }
 // Konten-Ansicht: Salden + letzte Umsätze
 async function bankRenderAccounts(box){
@@ -12157,7 +12198,7 @@ function showLastErrors(){
   d.id='errorBox';
   d.style.cssText='position:fixed;bottom:48px;right:12px;z-index:10001;background:#fff;border:2px solid #c0392b;border-radius:12px;padding:14px 16px;font-size:13px;max-width:360px;max-height:60vh;overflow:auto;box-shadow:0 8px 30px rgba(0,0,0,.25);line-height:1.6';
   const rows=(lastErrors.length?lastErrors:[{time:'',msg:'Keine Fehler protokolliert.'}]).map(e=>
-    '<div style="margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid #eee"><div style="color:#999;font-size:11px">'+e.time+'</div><div style="color:#c0392b">'+e.msg+'</div></div>').join('');
+    '<div style="margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid #eee"><div style="color:#999;font-size:11px">'+pvEsc(e.time)+'</div><div style="color:#c0392b">'+pvEsc(e.msg)+'</div></div>').join('');
   d.innerHTML='<div style="font-weight:700;margin-bottom:8px;color:#c0392b">Letzte Fehler</div>'+rows+
     '<div style="margin-top:6px;text-align:right"><button onclick="document.getElementById(\'errorBox\').remove()" style="background:#c0392b;color:#fff;border:0;border-radius:7px;padding:6px 12px;font-weight:600;cursor:pointer">Schließen</button></div>';
   document.body.appendChild(d);
@@ -12219,6 +12260,11 @@ async function checkInviteLink(){
   const type = params.get('type'); // invite | recovery | signup
   const access_token = params.get('access_token');
   const refresh_token = params.get('refresh_token');
+  // SICHERHEIT 11/2026: nur echte Einladungs-/Reset-Links annehmen
+  if(['invite','recovery','signup'].indexOf(type)<0){
+    try{ history.replaceState(null, '', window.location.pathname + window.location.search); }catch(e){}
+    return;
+  }
   // Supabase-Client muss bereit sein
   let tries=0;
   while(!sb && tries<30){ await new Promise(r=>setTimeout(r,150)); tries++; }
@@ -12235,6 +12281,8 @@ async function checkInviteLink(){
   }catch(e){ console.error('setSession Ausnahme:', e&&(e.message||e)); }
   // URL aufräumen, damit der Token nicht sichtbar bleibt
   try{ history.replaceState(null, '', window.location.pathname + window.location.search); }catch(e){}
+  // Anzeigen, für WELCHES Konto das Passwort gesetzt wird
+  try{ const r=await sb.auth.getUser(); window.__ddPwMail=(r&&r.data&&r.data.user&&r.data.user.email)||''; }catch(e){ window.__ddPwMail=''; }
   showSetPasswordDialog(type);
 }
 function showSetPasswordDialog(type){
@@ -12245,7 +12293,8 @@ function showSetPasswordDialog(type){
   document.getElementById('modalTitle').textContent = (type==='recovery')?'Neues Passwort festlegen':'Willkommen – Passwort festlegen';
   document.getElementById('modalBody').innerHTML=
     '<p style="color:var(--muted);font-size:14px;margin-bottom:14px">Lege jetzt dein persönliches Passwort fest. Danach kannst du dich damit anmelden.</p>'+
-    '<div class="field"><label>Neues Passwort</label><input id="setpw1" type="password" placeholder="mindestens 8 Zeichen"></div>'+
+    (window.__ddPwMail?'<p style="font-size:14px;margin-bottom:14px">Konto: <b>'+ddAttr(window.__ddPwMail)+'</b><br><span style="color:var(--muted);font-size:12.5px">Ist das nicht deine E-Mail-Adresse, schließe dieses Fenster und setze kein Passwort.</span></p>':'')+
+    '<div class="field"><label>Neues Passwort</label><input id="setpw1" type="password" placeholder="mindestens 12 Zeichen"></div>'+
     '<div class="field" style="margin-top:10px"><label>Passwort wiederholen</label><input id="setpw2" type="password" placeholder="nochmals eingeben"></div>';
   document.getElementById('modalFoot').innerHTML=
     '<button class="btn-primary" style="width:auto;padding:11px 22px" onclick="saveNewPassword()">Passwort speichern</button>';
@@ -12254,7 +12303,7 @@ function showSetPasswordDialog(type){
 async function saveNewPassword(){
   const p1=document.getElementById('setpw1').value;
   const p2=document.getElementById('setpw2').value;
-  if(!p1||p1.length<8){ toastHint('Bitte mindestens 8 Zeichen'); return; }
+  if(!p1||p1.length<12){ toastHint('Bitte mindestens 12 Zeichen'); return; }
   if(p1!==p2){ toast('Die Passwörter stimmen nicht überein',true); return; }
   if(!sb){ toast('Keine Verbindung zur Datenbank',true); return; }
   // Sicherstellen, dass wirklich eine Sitzung aus dem Einladungslink aktiv ist
@@ -15347,7 +15396,7 @@ window.tv4AbwDelete=tv4AbwDelete;
    ============================================================ */
 
 /* ---------- localStorage-Helfer + kleine Utilities ---------- */
-function v5Load(key, def){ try{ const s=localStorage.getItem(key); return s?JSON.parse(s):def; }catch(e){ return def; } }
+function v5Load(key, def){ try{ const s=localStorage.getItem(key); return s?ddNeutralDeep(JSON.parse(s)):def; }catch(e){ return def; } }
 function v5Save(key, val){ try{ localStorage.setItem(key, JSON.stringify(val)); }catch(e){} }
 function v5Uid(p){ return (p||'id')+Date.now().toString(36)+Math.floor(Math.random()*1e5).toString(36); }
 function v5DaysSince(iso){ if(!iso) return 9999; const d=new Date(String(iso).length<=10?iso+'T00:00:00':iso); return Math.floor((Date.now()-d.getTime())/86400000); }
@@ -15804,6 +15853,7 @@ async function v5KuendMail(s, betreff, text){
   }catch(e){ toast('E-Mail-Versand fehlgeschlagen',true); }
 }
 function v5KuendSpeichernMitarbeiter(){
+  if(!requireRoleAction('admin','buero','buchhaltung')) return;
   const ctx=window.__v5KuendCtx; if(!ctx) return;
   const s=staff.find(function(x){return x.id===ctx.staffId;}); if(!s) return;
   const datum=val('v5k_datum')||todayISO();
@@ -15826,6 +15876,7 @@ function v5KuendFirmaDownload(){
   v5DownloadTextPdf('Kündigung – '+fullName(s), val('v5k_text')||'', 'Kuendigung_'+fullName(s));
 }
 function v5KuendSpeichernFirma(send){
+  if(!requireRoleAction('admin','buero','buchhaltung')) return;
   const ctx=window.__v5KuendCtx; if(!ctx) return;
   const s=staff.find(function(x){return x.id===ctx.staffId;}); if(!s) return;
   const text=val('v5k_text')||v5KuendVorlageText(s);
@@ -15849,15 +15900,15 @@ function taxTaskRowHTML(t){
     '<div class="li-main" style="flex:1"><b>'+v5Esc(t.title)+'</b>'+
       '<div class="li-sub">'+v5Esc(t.name||'—')+(t.art==='kuendigung'?' · <span class="tag amber">Kündigung</span>':t.art==='arbeitspapiere'?' · <span class="tag amber">Austritt</span>':' · neuer Mitarbeiter')+'</div></div>'+
     '<div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap">'+
-      '<button class="btn-ghost btn-sm" style="width:auto" onclick="v5TaxAction(\''+t.id+'\')">'+btnLabel+'</button>'+
-      '<button class="btn-primary btn-sm" style="width:auto" onclick="v5TaxDone(\''+t.id+'\')">✓ Erledigt</button>'+
+      '<button class="btn-ghost btn-sm" style="width:auto" onclick="v5TaxAction(\''+String(t.id).replace(/[^a-zA-Z0-9_-]/g,'')+'\')">'+btnLabel+'</button>'+
+      '<button class="btn-primary btn-sm" style="width:auto" onclick="v5TaxDone(\''+String(t.id).replace(/[^a-zA-Z0-9_-]/g,'')+'\')">✓ Erledigt</button>'+
     '</div></div>';
 }
 function taxTaskDoneRowHTML(t){
   return '<div class="list-row" style="padding:10px 0;border-bottom:1px solid var(--line);opacity:.7">'+
     '<div class="li-main" style="flex:1"><b style="text-decoration:line-through">'+v5Esc(t.title)+'</b>'+
       '<div class="li-sub">'+v5Esc(t.name||'—')+' · erledigt am '+fmtDate(t.doneAt)+' · verschwindet in '+Math.max(0,5-v5DaysSince(t.doneAt))+' Tag(en)</div></div>'+
-    '<button class="btn-ghost btn-sm" style="width:auto" onclick="v5TaxReopen(\''+t.id+'\')">↺ Wieder öffnen</button></div>';
+    '<button class="btn-ghost btn-sm" style="width:auto" onclick="v5TaxReopen(\''+String(t.id).replace(/[^a-zA-Z0-9_-]/g,'')+'\')">↺ Wieder öffnen</button></div>';
 }
 function steuerberaterHTML(){
   v5EnsureTaxTasks(); v5PruneTaxTasks();
